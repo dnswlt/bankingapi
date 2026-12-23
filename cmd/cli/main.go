@@ -2,13 +2,14 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"strings"
 	"text/tabwriter"
-	"time"
 
 	"github.com/dnswlt/bankingapi/comdirect"
 	"golang.org/x/term"
@@ -71,7 +72,7 @@ func printTransactions(txs []comdirect.AccountTransaction) {
 func printPositions(positions []comdirect.DepotPosition) {
 	w := new(tabwriter.Writer)
 	w.Init(os.Stdout, 0, 4, 1, ' ', tabwriter.AlignRight)
-	fmt.Fprintf(w, "WKN\tISIN\tQty\tPrice\tMkt Value\t\n")
+	fmt.Fprintf(w, "WKN\tISIN\tQty\tUnit\tPrice\tUnit\tMkt Value\tUnit\t\n")
 	for i := range positions {
 		p := &positions[i]
 
@@ -83,107 +84,31 @@ func printPositions(positions []comdirect.DepotPosition) {
 		price := curPrice.GetPrice()
 		mktValue := p.GetCurrentValue()
 
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t\n", wkn, isin, qty.GetValue(), price.GetValue(), mktValue.GetValue())
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t\n", wkn, isin,
+			qty.GetValue(), qty.GetUnit(), price.GetValue(), price.GetUnit(), mktValue.GetValue(), mktValue.GetUnit())
 	}
 	w.Flush()
 }
 
-func main() {
-	credentialsPath := flag.String("credentials", ".bankingapi_credentials", "Path to JSON file with credentials")
-	oAuthTokenPath := flag.String("oauth-token", ".bankingapi_oauth_token", "Path to JSON file with existing OAuth token")
-	flag.Parse()
-
-	var cred comdirect.Credentials
-
-	if *credentialsPath != "" {
-		var err error
-		cred, err = comdirect.LoadCredentials(*credentialsPath)
-		if err != nil {
-			log.Fatalf("Failed to open credentials file: %v", err)
-		}
-		if cred.Password == "" {
-			// Credentials file contains no password: retrieve interactively.
-			cred.Password = readPassword("Enter your password/PIN: ")
-		}
-	} else {
-		cred = comdirect.Credentials{
-			ClientID:     readPassword("Enter your client_id: "),
-			ClientSecret: readPassword("Enter your client_secret: "),
-			Username:     readLine("Enter your username: "),
-			Password:     readPassword("Enter your password/PIN: "),
-		}
-	}
-
-	shouldRefreshToken := false
-	oauthToken, err := comdirect.LoadOAuthToken(*oAuthTokenPath)
+// login performs an interactive login, following the procedure from the REST API documentation.
+func login(ctx context.Context, c *comdirect.Client) error {
+	challenge, err := c.StartLogin(ctx)
 	if err != nil {
-		log.Printf("Failed to read OAuth token from %s: %v", *oAuthTokenPath, err)
-	} else {
-		log.Printf("Successfully read existing OAuth token from %s", *oAuthTokenPath)
-		tokenTTL := time.Until(oauthToken.ExpireTime)
-		if tokenTTL < 10*time.Second {
-			log.Printf("OAuth token expired at %v, will request a new token.", oauthToken.ExpireTime)
-			oauthToken = nil
-		} else if tokenTTL < 5*time.Minute {
-			log.Printf("OAuth token will expire at %v, will refresh the token.", oauthToken.ExpireTime)
-			shouldRefreshToken = true
-		}
+		return err
 	}
+	fmt.Printf("You should receive a TAN request via your configured mechanism (%s).\n", challenge.Type())
+	tan := readLine("Enter TAN (leave empty if you confirmed via photoTAN): ")
+	return c.CompleteLogin(ctx, challenge, tan)
+}
 
-	c := comdirect.NewClient(cred, oauthToken)
-	log.Printf("Using client with session ID %s", c.SessionID())
-
-	if oauthToken == nil {
-		// No token yet.
-		// Follow procedure from REST API documentation.
-
-		// Step 2.1: fetch an OAuth token.
-		err = c.FetchToken()
-		if err != nil {
-			log.Fatalf("Error fetching token: %v", err)
-		}
-
-		// Step 2.2 + 2.3: Get sessionTANInfo status.
-		sessionTANInfo, err := c.RequestSessionTAN()
-		if err != nil {
-			log.Fatalf("Error fetching auth info: %v", err)
-		}
-
-		// Step 2.4 + 2.5: Activate TAN and retrieve OAuth token.
-		fmt.Println("You should receive a TAN request via your configured mechanism (e.g. photoTAN).")
-		tan := readLine("Enter TAN (leave empty if you confirmed via photoTAN): ")
-		err = c.ActivateSessionTAN(tan, sessionTANInfo)
-		if err != nil {
-			log.Fatalf("Error activating session TAN: %v", err)
-		}
-
-		// Save token for later use
-		if *oAuthTokenPath != "" {
-			comdirect.SaveOAuthToken(*oAuthTokenPath, c.OAuthToken())
-		}
-	}
-	if shouldRefreshToken {
-		err := c.RefreshToken()
-		if err != nil {
-			log.Fatalf("Failed to refresh token: %v", err)
-		}
-		if *oAuthTokenPath != "" {
-			err := comdirect.SaveOAuthToken(*oAuthTokenPath, c.OAuthToken())
-			if err != nil {
-				log.Fatalf("Failed to save refreshed token: %v", err)
-			}
-		}
-	}
-
-	// Client is ready for use.
-
-	balances, err := c.ListAccountBalances()
+func printAll(ctx context.Context, c *comdirect.Client) error {
+	balances, err := c.ListAccountBalances(ctx)
 	if err != nil {
-		log.Fatalf("Error listing balances: %v", err)
+		return err
 	}
 	for i := range balances {
 		printBalance(&balances[i])
-		txs, err := c.ListAccountTransactions(balances[i].GetAccountId())
+		txs, err := c.ListAccountTransactions(ctx, balances[i].GetAccountId())
 		if err != nil {
 			log.Printf("Error listing transactions: %v", err)
 			continue
@@ -192,26 +117,78 @@ func main() {
 		fmt.Println()
 	}
 
-	depots, err := c.ListDepots()
+	depots, err := c.ListDepots(ctx)
 	if err != nil {
-		log.Fatalf("Error listing depots: %v", err)
+		return err
 	}
-
 	for _, depot := range depots {
 		fmt.Printf("Positions for depot %s (%s).\n", depot.GetDepotDisplayId(), depot.GetDepotId())
-		positions, err := c.GetDepotPositions(depot.GetDepotId())
+		positions, err := c.GetDepotPositions(ctx, depot.GetDepotId())
 		if err != nil {
-			log.Printf("Failed to get depot positions: %v", err)
+			log.Printf("Error listing positions: %v", err)
 			continue
 		}
 		printPositions(positions)
 	}
+	return nil
+}
 
-	if *oAuthTokenPath == "" {
-		// If we don't save the token, there is no point in keeping it alive.
-		err = c.RevokeToken()
+func run(credentialsPath, oAuthTokenPath string) error {
+	ctx := context.Background()
+
+	var cred comdirect.Credentials
+	if credentialsPath != "" {
+		var err error
+		cred, err = comdirect.LoadCredentials(credentialsPath)
 		if err != nil {
-			log.Fatalf("Error revoking token: %v", err)
+			return err
 		}
+	} else {
+		cred = comdirect.Credentials{
+			ClientID:     readPassword("Enter your client_id: "),
+			ClientSecret: readPassword("Enter your client_secret: "),
+			Username:     readLine("Enter your username: "),
+		}
+	}
+
+	var opts []comdirect.Option
+	if oAuthTokenPath != "" {
+		token, err := comdirect.LoadOAuthToken(oAuthTokenPath)
+		if err == nil {
+			opts = append(opts, comdirect.WithOAuthToken(token))
+		} else if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("Ignoring existing OAuth token: %v", err)
+		}
+	}
+
+	c := comdirect.NewClient(cred, opts...)
+	err := printAll(ctx, c)
+	if errors.Is(err, comdirect.ErrLoginRequired) {
+		// The password is only needed for a new login, not to resume a session.
+		if cred.Password == "" {
+			cred.Password = readPassword("Enter your password/PIN: ")
+		}
+		c = comdirect.NewClient(cred)
+		if err := login(ctx, c); err != nil {
+			return fmt.Errorf("login failed: %w", err)
+		}
+		err = printAll(ctx, c)
+	}
+
+	if oAuthTokenPath == "" {
+		// If we don't save the token, there is no point in keeping it alive.
+		return errors.Join(err, c.Logout(ctx))
+	}
+	// Save the token even after errors: it may have been refreshed.
+	return errors.Join(err, comdirect.SaveOAuthToken(oAuthTokenPath, c.OAuthToken()))
+}
+
+func main() {
+	credentialsPath := flag.String("credentials", ".bankingapi_credentials", "Path to JSON file with credentials")
+	oAuthTokenPath := flag.String("oauth-token", ".bankingapi_oauth_token", "Path to JSON file with existing OAuth token")
+	flag.Parse()
+
+	if err := run(*credentialsPath, *oAuthTokenPath); err != nil {
+		log.Fatal(err)
 	}
 }
