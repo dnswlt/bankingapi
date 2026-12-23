@@ -145,6 +145,10 @@ func (c *Client) requestToken(ctx context.Context, form url.Values) (OAuthToken,
 // once the user has confirmed it.
 //
 // An existing session of the client remains usable until the login is completed.
+//
+// Only call StartLogin if the user asked for it, and never retry it automatically:
+// comdirect locks the user's access to online banking if five TANs were requested
+// without using a correct one in between.
 func (c *Client) StartLogin(ctx context.Context) (*LoginChallenge, error) {
 	token, err := c.requestToken(ctx, url.Values{
 		"grant_type": {"password"},
@@ -167,6 +171,9 @@ func (c *Client) StartLogin(ctx context.Context) (*LoginChallenge, error) {
 
 // CompleteLogin completes a login after the user has confirmed it.
 // The tan must be empty if the user confirmed the login in the photoTAN app.
+//
+// Never retry CompleteLogin automatically: comdirect locks the user's access to
+// online banking after three wrong TANs.
 func (c *Client) CompleteLogin(ctx context.Context, login *LoginChallenge, tan string) error {
 	if err := c.activateSession(ctx, login, tan); err != nil {
 		return fmt.Errorf("failed to activate session: %w", err)

@@ -34,6 +34,11 @@ for _, d := range depots {
 * Amounts are decimal strings, exactly as sent by the API.
 * Use `comdirect.WithBaseURL` to run against a fake server in tests.
 
+**Never start or complete a login automatically, e.g. in a retry loop.** comdirect locks your
+access to online banking after three wrong TANs, or if five TANs were requested without using
+a correct one in between. The library does not enforce this. The programs in this repository do,
+see [Login limit](#login-limit).
+
 ## Try it
 
 This repository contains a small [CLI tool](./cmd/cli/main.go) that you can use
@@ -75,8 +80,44 @@ your phone, asking you for a photoTAN. Grant this request and **ONLY THEN** proc
 
 The tool will print your account balances, recent transactions, and depot positions to stdout.
 
-The session's OAuth token is stored in `.bankingapi_oauth_token`, so that you do not need
-a new TAN if you run the CLI again shortly after. Use `-oauth-token ""` to disable this.
+The session's OAuth token is stored in `.bankingapi_oauth_token` next to the credentials file,
+so that you do not need a new TAN if you run the CLI again shortly after.
+
+Use `-credentials` to specify a different credentials file. With `-credentials ""`, the CLI
+prompts for all credentials and does not store the token. The login limit does not apply then.
+
+### Login limit
+
+To keep comdirect from locking your access, the programs in this repository refuse to log in
+after two logins in a row that failed or were not completed. This is stored next to the
+credentials file (`.bankingapi_login_attempt_*`). If it happens, log in on the comdirect website,
+then run the program with `-reset-logins` once.
+
+## Import into kontoo
+
+`kontoo-comdirect` is an importer for [kontoo](https://github.com/dnswlt/kontoo). It returns the
+balances of your accounts and the positions of your depots.
+
+```bash
+go install github.com/dnswlt/bankingapi/cmd/kontoo-comdirect@latest
+
+# Try it in a terminal. This prints the data as JSON.
+kontoo-comdirect -credentials /path/to/credentials.json -interactive
+```
+
+Without `-interactive`, it reads requests from stdin and writes one response per request to stdout.
+All messages are JSON objects on a single line, see [protocol.go](./cmd/kontoo-comdirect/protocol.go):
+
+```
+> {"method":"fetch"}
+< {"form":{"id":"1","message":"Log in to comdirect. ...","fields":[{"name":"password","label":"Password/PIN","type":"password"}],"submit":"Log in"}}
+> {"method":"submit","form":"1","values":{"password":"..."}}
+< {"form":{"id":"2","message":"Confirm the login in your photoTAN app first. ...","submit":"Continue"}}
+> {"method":"submit","form":"2"}
+< {"data":{"accounts":[...],"positions":[...]}}
+```
+
+The session is shared with the example CLI if both use the same credentials file.
 
 ## Data model
 

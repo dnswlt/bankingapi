@@ -12,6 +12,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/dnswlt/bankingapi/comdirect"
+	"github.com/dnswlt/bankingapi/internal/session"
 	"golang.org/x/term"
 )
 
@@ -90,15 +91,9 @@ func printPositions(positions []comdirect.DepotPosition) {
 	w.Flush()
 }
 
-// login performs an interactive login, following the procedure from the REST API documentation.
-func login(ctx context.Context, c *comdirect.Client) error {
-	challenge, err := c.StartLogin(ctx)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("You should receive a TAN request via your configured mechanism (%s).\n", challenge.Type())
-	tan := readLine("Enter TAN (leave empty if you confirmed via photoTAN): ")
-	return c.CompleteLogin(ctx, challenge, tan)
+func readTAN(tanType string) string {
+	fmt.Printf("You should receive a TAN request via your configured mechanism (%s).\n", tanType)
+	return readLine("Enter TAN (leave empty if you confirmed via photoTAN): ")
 }
 
 func printAll(ctx context.Context, c *comdirect.Client) error {
@@ -133,62 +128,79 @@ func printAll(ctx context.Context, c *comdirect.Client) error {
 	return nil
 }
 
-func run(credentialsPath, oAuthTokenPath string) error {
-	ctx := context.Background()
-
-	var cred comdirect.Credentials
-	if credentialsPath != "" {
-		var err error
-		cred, err = comdirect.LoadCredentials(credentialsPath)
-		if err != nil {
-			return err
-		}
-	} else {
-		cred = comdirect.Credentials{
-			ClientID:     readPassword("Enter your client_id: "),
-			ClientSecret: readPassword("Enter your client_secret: "),
-			Username:     readLine("Enter your username: "),
-		}
+// run uses the stored session, and logs in if there is none.
+func run(ctx context.Context, credentialsPath string) error {
+	s, err := session.Open(credentialsPath)
+	if err != nil {
+		return err
 	}
-
-	var opts []comdirect.Option
-	if oAuthTokenPath != "" {
-		token, err := comdirect.LoadOAuthToken(oAuthTokenPath)
-		if err == nil {
-			opts = append(opts, comdirect.WithOAuthToken(token))
-		} else if !errors.Is(err, os.ErrNotExist) {
-			log.Printf("Ignoring existing OAuth token: %v", err)
-		}
+	printData := func(c *comdirect.Client) error { return printAll(ctx, c) }
+	err = s.Do(printData)
+	if !errors.Is(err, comdirect.ErrLoginRequired) {
+		return err
 	}
-
-	c := comdirect.NewClient(cred, opts...)
-	err := printAll(ctx, c)
-	if errors.Is(err, comdirect.ErrLoginRequired) {
-		// The password is only needed for a new login, not to resume a session.
-		if cred.Password == "" {
-			cred.Password = readPassword("Enter your password/PIN: ")
-		}
-		c = comdirect.NewClient(cred)
-		if err := login(ctx, c); err != nil {
-			return fmt.Errorf("login failed: %w", err)
-		}
-		err = printAll(ctx, c)
+	if err := s.CheckLoginAllowed(); err != nil {
+		return err
 	}
-
-	if oAuthTokenPath == "" {
-		// If we don't save the token, there is no point in keeping it alive.
-		return errors.Join(err, c.Logout(ctx))
+	// The password is only needed for a new login, not to resume a session.
+	var password string
+	if !s.HasPassword() {
+		password = readPassword("Enter your password/PIN: ")
 	}
-	// Save the token even after errors: it may have been refreshed.
-	return errors.Join(err, comdirect.SaveOAuthToken(oAuthTokenPath, c.OAuthToken()))
+	login, err := s.StartLogin(ctx, password)
+	if err != nil {
+		return fmt.Errorf("login failed: %w", err)
+	}
+	if err := login.Complete(ctx, readTAN(login.Type())); err != nil {
+		return fmt.Errorf("login failed: %w", err)
+	}
+	return s.Do(printData)
+}
+
+// runWithoutFiles prompts for all credentials and does not store anything.
+func runWithoutFiles(ctx context.Context) error {
+	c := comdirect.NewClient(comdirect.Credentials{
+		ClientID:     readPassword("Enter your client_id: "),
+		ClientSecret: readPassword("Enter your client_secret: "),
+		Username:     readLine("Enter your username: "),
+		Password:     readPassword("Enter your password/PIN: "),
+	})
+	login, err := c.StartLogin(ctx)
+	if err != nil {
+		return fmt.Errorf("login failed: %w", err)
+	}
+	if err := c.CompleteLogin(ctx, login, readTAN(login.Type())); err != nil {
+		return fmt.Errorf("login failed: %w", err)
+	}
+	return errors.Join(printAll(ctx, c), c.Logout(ctx))
+}
+
+func reset(credentialsPath string) error {
+	s, err := session.Open(credentialsPath)
+	if err != nil {
+		return err
+	}
+	return s.ResetLoginAttempts()
 }
 
 func main() {
-	credentialsPath := flag.String("credentials", ".bankingapi_credentials", "Path to JSON file with credentials")
-	oAuthTokenPath := flag.String("oauth-token", ".bankingapi_oauth_token", "Path to JSON file with existing OAuth token")
+	credentialsPath := flag.String("credentials", ".bankingapi_credentials", "Path to JSON file with credentials (\"\" to enter them interactively). The OAuth token is stored in the same directory.")
+	resetLogins := flag.Bool("reset-logins", false, "Allow new logins after too many failed ones, then exit. Log in on the comdirect website first.")
 	flag.Parse()
 
-	if err := run(*credentialsPath, *oAuthTokenPath); err != nil {
+	ctx := context.Background()
+	var err error
+	if *credentialsPath == "" {
+		err = runWithoutFiles(ctx)
+	} else if *resetLogins {
+		err = reset(*credentialsPath)
+	} else {
+		err = run(ctx, *credentialsPath)
+	}
+	if err != nil {
+		if errors.Is(err, session.ErrTooManyLogins) {
+			log.Print("Log in on the comdirect website first. Then use -reset-logins to try again.")
+		}
 		log.Fatal(err)
 	}
 }
